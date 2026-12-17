@@ -44,8 +44,8 @@ info=lua.eval("require 'Info'")
 schema=lua.eval("require 'Metadata'")
 tagset=lua.eval("require 'Tagset'")
 fields={f.id for f in schema.metadataFieldsForPhotos.values()}
-assert len(fields)==15
-assert {s.split('.')[-1] for s in tagset['items'].values() if s.startswith(info.LrToolkitIdentifier+'.')}==fields-{'stamp'}
+assert len(fields)==16 and schema.schemaVersion==2
+assert {s.split('.')[-1] for s in tagset['items'].values() if s.startswith(info.LrToolkitIdentifier+'.')}==fields-{'stamp','loupeHeading'}
 recipe=lua.eval("require 'Recipe'")
 with tempfile.TemporaryDirectory(prefix="Exif test ") as tmp:
     lua.globals().tmp=tmp
@@ -53,6 +53,7 @@ with tempfile.TemporaryDirectory(prefix="Exif test ") as tmp:
     _PLUGIN={}
     calls=0
     local prefs={}
+    allowed=true
     local tasks={pcall=pcall,execute=function(cmd) calls=calls+1 return os.execute(cmd) end,
         startAsyncTask=function(fn) fn() end, yield=function() end}
     local files={
@@ -64,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix="Exif test ") as tmp:
       LrUUID={generateUUID=function() return 'test' end},LrFileUtils=files,
       LrApplication={activeCatalog=function() return catalog end},
       LrPrefs={prefsForPlugin=function() return prefs end},
-      LrDialogs={message=function(_,msg) lastMessage=msg end},
+      LrDialogs={confirm=function() return allowed and 'ok' or 'cancel' end,message=function(_,msg) lastMessage=msg end},
       LrProgressScope=function() return {setCancelable=function() end, isCanceled=function() return false end, setPortionComplete=function() end, done=function() end} end}
     function import(s) return assert(mods[s],s) end
     function simulate(path)
@@ -79,16 +80,85 @@ with tempfile.TemporaryDirectory(prefix="Exif test ") as tmp:
         local before=calls
         engine.start()
         assert(photo.values.simulation=='Classic Chrome', 'auto scan failed')
+        local loupe=require 'Loupe'
+        assert(not photo.values.loupeHeading and not loupe.enabled())
+        prefs.loupeEnabled=true
+        i=0
         engine.start()
+        assert(photo.values.loupeHeading=='Classic Chrome  ·  '..path:match('([^/]+)$'))
         assert(calls==before+1, 'cached photo was scanned twice')
         engine.stopped=false
         engine.selected()
         assert(lastMessage=='Read  1',lastMessage)
+        assert(photo.values.simulation=='Classic Chrome')
+        local oldpath=path
+        path='/offline/Example 02.RAF'
+        photo.values={}
+        photo.getFormattedMetadata=function() return 'Other Camera' end
+        local n=calls
+        i=0
+        engine.start()
+        assert(calls==n and photo.values.loupeHeading=='Example 02.RAF')
+        assert(not photo.values.simulation)
+        photo.getFormattedMetadata=function() return 'X-T50' end
+        photo.values={simulation='Reala Ace'}
+        i=0
+        engine.start()
+        assert(photo.values.loupeHeading=='Reala Ace  ·  Example 02.RAF')
+        photo.values={}
+        path=oldpath
+        i=0
+        engine.start()
+        assert(photo.values.loupeHeading=='Classic Chrome  ·  '..path:match('([^/]+)$'))
+        assert(loupe.text('/abc/File.JPG',nil)=='File.JPG')
+        assert(loupe.text('/abc/File.JPG','')=='File.JPG')
+        assert(loupe.text('/abc/Renamed.JPG','Provia')=='Provia  ·  Renamed.JPG')
         engine.toggle()
         assert(prefs.paused)
         require('Engine').stopped=true
     end
     """)
+    # Simulate the macOS preferences command. Never access a user's Lightroom settings.
+    lua.globals().formatter=info.LrToolkitIdentifier+'.loupeHeading'
+    lua.execute('''
+    local loupe=require 'Loupe'
+    local tasks=import 'LrTasks'
+    local execute=tasks.execute
+    local previous='com.adobe.copynameOrFilename'
+    local current=previous
+    local deny=false
+    local count=0
+    tasks.execute=function(cmd)
+        assert(cmd:find('AgLibrary_loupeInfo2Text1_v4',1,true))
+        if cmd:find('defaults read',1,true) then
+            local file=assert(io.open(tmp..'/film-dial-test.txt','w'))
+            file:write(current)
+            file:close()
+            return 0
+        end
+        assert(cmd:find('defaults write',1,true))
+        if deny then return 1 end
+        current=assert(cmd:match("%-string '([%w%._%-]+)'$"))
+        count=count+1
+        return 0
+    end
+    allowed=false
+    loupe.menu()
+    assert(count==0 and current==previous)
+    allowed=true
+    deny=true
+    loupe.menu()
+    assert(count==0 and not loupe.enabled())
+    deny=false
+    loupe.menu()
+    assert(count==1 and current==formatter and loupe.enabled(),lastMessage)
+    loupe.menu()
+    assert(count==2 and current==previous and not loupe.enabled(),lastMessage)
+    current='invalid value'
+    loupe.menu()
+    assert(count==2 and not loupe.enabled())
+    tasks.execute=execute
+    ''')
     reader=lua.eval("require 'Reader'")
     for ext,mode,sat,expected in [('jpg',0x600,128,'Classic Chrome'),('RAF',0xb00,0,'Reala Ace'),('JPEG',0,0x501,'Acros + R'),('raf',None,0x310,'Sepia'),('jpg',0,0,'Provia'),('jpg',None,0,None)]:
         path=Path(tmp)/("A photo's $(echo hello)."+ext)

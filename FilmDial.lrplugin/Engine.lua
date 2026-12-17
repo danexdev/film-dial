@@ -7,9 +7,24 @@ local prefs = import 'LrPrefs'.prefsForPlugin()
 local fields = require 'Metadata'
 local reader = require 'Reader'
 local recipe = require 'Recipe'
+local loupe = require 'Loupe'
 local M = { stopped=false, busy=false }
+-- A first visit may be a cached, offline or non-Fujifilm image. Keep the
+-- heading independent of the indexed film simulation and of ExifTool.
+local function syncHeading(catalog,photo,path)
+    if not loupe.enabled() or not path then return true end
+    local value = loupe.text(path,photo:getPropertyForPlugin(_PLUGIN,'simulation'))
+    if photo:getPropertyForPlugin(_PLUGIN,'loupeHeading')==value then return true end
+    return catalog:withPrivateWriteAccessDo(function()
+        if not M.stopped and photo:getRawMetadata('path')==path then
+            photo:setPropertyForPlugin(_PLUGIN,'loupeHeading',value)
+        end
+    end,{timeout=2})=='executed'
+end
+
 local function readOne(catalog,photo,refresh)
     local path = photo:getRawMetadata('path')
+    if not syncHeading(catalog,photo,path) then return 'Catalog busy' end
     local ext = path and path:lower():match('%.([a-z]+)$')
     if ext~='jpg' and ext~='jpeg' and ext~='raf' then return 'Skipped' end
     local model = photo:getFormattedMetadata('cameraModel')
@@ -23,11 +38,15 @@ local function readOne(catalog,photo,refresh)
     if not data then return problem end
     if M.stopped or photo:getRawMetadata('path')~=path then return 'Skipped' end
     data.stamp = stamp
+    if loupe.enabled() then
+        data.loupeHeading = loupe.text(path,data.simulation)
+    end
     -- Only this plug-in's private catalog fields. No Develop settings or XMP.
     local result = catalog:withPrivateWriteAccessDo(function()
         for _,field in ipairs(fields.metadataFieldsForPhotos) do
             local value=data[field.id]
-            if photo:getPropertyForPlugin(_PLUGIN,field.id)~=value then
+            if (field.id~='loupeHeading' or loupe.enabled()) and
+               photo:getPropertyForPlugin(_PLUGIN,field.id)~=value then
                 photo:setPropertyForPlugin(_PLUGIN,field.id,value)
             end
         end
@@ -42,7 +61,7 @@ function M.start()
     tasks.startAsyncTask(function()
         local last, pending, failures
         while not M.stopped do
-            tasks.sleep(0.35)
+            tasks.sleep(0.20)
             if M.stopped then break end
             if M.busy or prefs.paused then
                 pending, last = nil, nil
@@ -51,7 +70,11 @@ function M.start()
                     local cat = app.activeCatalog()
                     local photo = cat:getTargetPhoto()
                     -- Ignore fleeting selections while holding down an arrow key.
-                    if photo~=pending then pending,failures=photo,0
+                    if photo~=pending then
+                        pending,failures=photo,0
+                        if photo and loupe.enabled() then
+                            syncHeading(cat,photo,photo:getRawMetadata('path'))
+                        end
                     elseif photo and photo~=last then
                         local state = readOne(cat,photo,false)
                         if state=='Catalog busy' or state=='Offline' then

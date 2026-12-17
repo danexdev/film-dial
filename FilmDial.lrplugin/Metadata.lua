@@ -19,5 +19,6 @@ add('sharpness', 'Sharpness')
 add('noise', 'High ISO NR')
 add('clarity', 'Clarity')
 add('source', 'Camera Data')
+add('loupeHeading', 'Loupe Heading')
 fields[#fields+1] = { id='stamp', version=1, dataType='string' }
-return { schemaVersion = 1, metadataFieldsForPhotos = fields }
+return { schemaVersion = 2, metadataFieldsForPhotos = fields }
